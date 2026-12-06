@@ -303,23 +303,32 @@ class Bridge:
             return text, prompt, meta
 
         # OpenAI-compatible upstream (opencode2api, OpenCode inference, etc.)
-        response = self.request(
-            "POST",
-            "/chat/completions",
-            {
-                "model": upstream_model,
-                "messages": messages,
-                "stream": False,
-            },
-        )
+        # Forward the full client body (tools/tool_choice/max_tokens/etc.). Dropping
+        # them breaks tool-calling history: upstream sees assistant.tool_calls / tool
+        # messages but no tool definitions and rejects the request.
+        payload = dict(raw_body or {})
+        payload["model"] = upstream_model
+        payload["messages"] = messages
+        payload["stream"] = False
+        response = self.request("POST", "/chat/completions", payload)
         try:
             data = json.loads(response.read().decode("utf-8"))
         except ValueError as exc:
             raise UpstreamError(502, "invalid JSON from upstream chat completions") from exc
         choices = data.get("choices", []) if isinstance(data, dict) else []
         text = ""
+        tool_calls = None
+        usage = None
+        if isinstance(data, dict):
+            usage = data.get("usage")
         if choices:
-            text = str((choices[0].get("message") or {}).get("content") or "")
+            message = choices[0].get("message") or {}
+            text = str(message.get("content") or "")
+            tool_calls = message.get("tool_calls") or None
+        if tool_calls:
+            meta["tool_calls"] = tool_calls
+        if usage:
+            meta["usage"] = usage
         return text, prompt, meta
 
 
@@ -559,11 +568,12 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return
 
         upstream_model = self.bridge.upstream_model(model)
-        response = self.bridge.request(
-            "POST",
-            "/chat/completions",
-            {"model": upstream_model, "messages": messages, "stream": True},
-        )
+        # Forward full client body so tool definitions/history survive streaming too.
+        payload = dict(body or {})
+        payload["model"] = upstream_model
+        payload["messages"] = messages
+        payload["stream"] = True
+        response = self.bridge.request("POST", "/chat/completions", payload)
         self._sse_start()
         aliases = self.bridge.reverse_aliases
         for raw_line in response:
