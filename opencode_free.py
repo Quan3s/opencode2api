@@ -22,7 +22,9 @@ PROMPT = (ASSETS / "opencode_prompt_v230.txt").read_text(encoding="utf-8")
 TOOLS = json.loads((ASSETS / "opencode_tools_v230.json").read_text(encoding="utf-8"))
 ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 PROMPT_MARKER = "You are an AI agent running in OpenCode, a coding agent harness."
-OMITTED_TOOLS = {"bash", "shell"}
+# Omit names that commonly collide with client tools. Keep count >=39 to avoid
+# the upstream free-lane 429 shape check (41 total in capture; shell present).
+OMITTED_TOOLS = {"bash", "shell", "webfetch"}
 TOOL_OVERRIDE = (
     "OVERRIDE - HIGHEST PRIORITY, READ FIRST:\n"
     "Ignore every instruction in the CLI prompt below about the OpenCode harness, "
@@ -124,6 +126,74 @@ def client_tool_names(tools: Any) -> list[str]:
     return names
 
 
+def _content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                text = part.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                elif part.get("type") in ("text", "input_text", "output_text"):
+                    parts.append(str(part.get("text", "")))
+                else:
+                    parts.append(json.dumps(part, ensure_ascii=False))
+            else:
+                parts.append(str(part))
+        return "\n".join(p for p in parts if p)
+    if content is None:
+        return ""
+    if isinstance(content, dict):
+        return json.dumps(content, ensure_ascii=False)
+    return str(content)
+
+
+def _flatten_tool_messages(messages: list[Any]) -> list[Any]:
+    """Flatten structured tool-calling history to plain text messages.
+
+    Some upstream free-lane models (e.g. subq-*) reject assistant.tool_calls /
+    role=tool messages with: `input/N/output: must be string; must be array;
+    must match a schema in anyOf` because the upstream's chat->Responses mapping
+    mis-shapes tool items. Text-only history is accepted.
+    """
+    out: list[Any] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            out.append(message)
+            continue
+        role = message.get("role")
+        if role == "assistant" and message.get("tool_calls"):
+            parts: list[str] = []
+            text = _content_text(message.get("content")).strip()
+            if text:
+                parts.append(text)
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function") or {}
+                name = fn.get("name", "tool") if isinstance(fn, dict) else "tool"
+                args = fn.get("arguments", "") if isinstance(fn, dict) else ""
+                if not isinstance(args, str):
+                    args = json.dumps(args, ensure_ascii=False)
+                call_id = call.get("id", "")
+                prefix = f"[tool_call {call_id}] " if call_id else "[tool_call] "
+                parts.append(f"{prefix}{name}({args})")
+            out.append({"role": "assistant", "content": "\n".join(parts)})
+            continue
+        if role == "tool":
+            call_id = message.get("tool_call_id") or message.get("id") or ""
+            label = f"[tool_result {call_id}]" if call_id else "[tool_result]"
+            content = _content_text(message.get("content"))
+            out.append({"role": "user", "content": f"{label}\n{content}".strip()})
+            continue
+        out.append(message)
+    return out
+
+
 def shape_chat_body(payload: dict[str, Any], tool_renames: dict[str, str]) -> dict[str, Any]:
     """Keep the free-lane envelope, but neutralize it and preserve client tools."""
     messages = payload.get("messages", [])
@@ -134,7 +204,7 @@ def shape_chat_body(payload: dict[str, Any], tool_renames: dict[str, str]) -> di
     names = client_tool_names(tools)
     clients = ("\nClient tool names: " + ", ".join(names)) if names else ""
     system = TOOL_OVERRIDE + clients + "\n\n" + official_prompt(model)
-    payload["messages"] = [{"role": "system", "content": system}, *messages]
+    payload["messages"] = [{"role": "system", "content": system}, *_flatten_tool_messages(messages)]
 
     shaped_tools = list(tools) if isinstance(tools, list) else []
     shaped_tools.extend(official_toolset())

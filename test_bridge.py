@@ -291,11 +291,12 @@ class FreeModeTests(unittest.TestCase):
         self.assertIn("You are an AI agent running in OpenCode", system)
         self.assertIn("Client tool names: my_tool", system)
         self.assertEqual(body["messages"][1], {"role": "system", "content": "SYSTEM CỦA CLIENT"})
-        self.assertEqual(len(body["tools"]), 41)  # 1 client tool + 40 official tools
+        self.assertEqual(len(body["tools"]), 40)  # 1 client tool + 39 official tools
         self.assertEqual(body["tools"][0]["function"]["name"], "my_tool")
         official_names = [t["function"]["name"] for t in body["tools"][1:]]
         self.assertNotIn("bash", official_names)
         self.assertNotIn("shell", official_names)
+        self.assertNotIn("webfetch", official_names)
         self.assertEqual(headers["user-agent"], "opencode/latest/2.3.0/cli")
         self.assertEqual(headers["x-opencode-client"], "cli")
         self.assertRegex(headers["b3"], r"^[0-9a-f]{32}-[0-9a-f]{16}-1-[0-9a-f]{16}$")
@@ -315,6 +316,34 @@ class FreeModeTests(unittest.TestCase):
         self.assertIn("Hello ", raw)
         self.assertIn("from free tier", raw)
         self.assertTrue(raw.endswith("data: [DONE]\n\n"))
+
+    def test_tool_history_is_flattened_for_upstream(self):
+        # subq-* upstream rejects structured tool_calls/tool messages; flatten to text.
+        payload = {
+            "model": "big-pickle",
+            "messages": [
+                {"role": "user", "content": "Mở example.com"},
+                {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": "call_test_1", "type": "function",
+                     "function": {"name": "open_url", "arguments": "{\"url\":\"example.com\"}"}},
+                ]},
+                {"role": "tool", "tool_call_id": "call_test_1", "content": "{\"url\":\"https://example.com/\"}"},
+                {"role": "user", "content": "ok?"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "open_url", "parameters": {}}}],
+        }
+        status, raw, _ = _call(self.url, "/v1/chat/completions", payload)
+        self.assertEqual(status, 200)
+        captured = FakeUpstream.free_captured[-1]
+        msgs = captured["body"]["messages"]
+        roles = [m.get("role") for m in msgs]
+        self.assertNotIn("tool", roles)
+        self.assertTrue(all(not m.get("tool_calls") for m in msgs if isinstance(m, dict)))
+        self.assertEqual(msgs[-3]["role"], "assistant")
+        self.assertIn("[tool_call call_test_1] open_url(", msgs[-3]["content"])
+        self.assertEqual(msgs[-2]["role"], "user")
+        self.assertIn("[tool_result call_test_1]", msgs[-2]["content"])
+        self.assertIn("https://example.com/", msgs[-2]["content"])
 
 
 class SseToolCallTests(unittest.TestCase):
